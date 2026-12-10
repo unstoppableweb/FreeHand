@@ -21,6 +21,7 @@ from freehand import __version__, acp_mcp, control, mcp, session
 from freehand.runtime.agent import image_part
 
 MAX_BYTES = 16 * 1024 * 1024
+MAX_SYSTEM_PROMPT_APPEND_BYTES = 32 * 1024
 
 
 class RpcError(Exception):
@@ -33,6 +34,35 @@ def string(obj: dict[str, Any], key: str) -> str:
     if not isinstance(value, str) or not value or "\x00" in value:
         raise RpcError(-32602, f"{key} must be a nonempty string.")
     return value
+
+
+def system_prompt_append(meta: Any) -> str | None:
+    if meta is None:
+        return None
+    if not isinstance(meta, dict):
+        raise RpcError(-32602, "_meta must be an object.")
+    freehand = meta.get("freehand")
+    if freehand is None:
+        return None
+    if not isinstance(freehand, dict):
+        raise RpcError(-32602, "_meta.freehand must be an object.")
+    prompt = freehand.get("systemPrompt")
+    if prompt is None:
+        return None
+    if not isinstance(prompt, dict):
+        raise RpcError(-32602, "_meta.freehand.systemPrompt must be an object.")
+    append = prompt.get("append")
+    if append is None:
+        return None
+    if not isinstance(append, str) or "\x00" in append:
+        raise RpcError(-32602, "_meta.freehand.systemPrompt.append must be a string without NUL bytes.")
+    try:
+        size = len(append.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise RpcError(-32602, "_meta.freehand.systemPrompt.append must be valid UTF-8.") from None
+    if size > MAX_SYSTEM_PROMPT_APPEND_BYTES:
+        raise RpcError(-32602, "_meta.freehand.systemPrompt.append exceeds 32 KiB.")
+    return append or None
 
 
 def content(blocks: Any) -> tuple[str, list[tuple[str, bytes]]]:
@@ -319,6 +349,7 @@ class Server:
             raise RpcError(-32602, "cwd must be an existing absolute directory.")
         cwd = cwd.resolve()
         specs = acp_mcp.validate(params.get("mcpServers"), cwd)
+        append = system_prompt_append(params.get("_meta"))
         if load:
             sid = string(params, "sessionId")
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", sid):
@@ -336,13 +367,21 @@ class Server:
                 old.close()
                 del self.sessions[sid]
         else:
-            directory = session.create(cwd, interactive=True, overrides=self.overrides)
+            overrides = {**self.overrides, "system_prompt_append": append} if append else self.overrides
+            directory = session.create(cwd, interactive=True, overrides=overrides)
         broker = acp_mcp.Broker(directory, specs)
         try:
             ctl = control.Controller(directory, cwd)
             if ctl.locked_elsewhere():
                 ctl.closed = True
                 raise RpcError(-32000, "Session is running in another Freehand process.")
+            if load and append and not ctl.agent.cfg.get("system_prompt_append"):
+                disk_cfg = json.loads((directory / "config.json").read_text(encoding="utf-8"))
+                if not disk_cfg.get("system_prompt_append"):
+                    disk_cfg["system_prompt_append"] = append
+                    session._atomic_write_json(directory / "config.json", disk_cfg)
+                    ctl.agent.cfg["system_prompt_append"] = append
+                    ctl.agent.load_prompt()
             known = acp_mcp.servers(session.load_settings(), directory)
             names = [name for name, spec in known.items() if not spec.get("_acp_removed")]
             ctl.mcp_names = names

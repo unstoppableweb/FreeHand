@@ -90,6 +90,12 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
 - `session/load`: uses an exact Freehand session ID, replays saved messages and tools, and binds the client's current
   MCP servers. The supplied `cwd` must match the saved working directory. History is replayed, not re-executed.
 
+Clients can supply `_meta.freehand.systemPrompt.append` in `session/new` or `session/load`. FreeHand stores the first
+non-empty value for the session. The string can contain up to 32 KiB of UTF-8 text without NUL bytes. Later loads reuse
+the stored text, including when the request omits the field. Sessions without a stored append use the default system
+prompt. FreeHand expands `{transcript_path}` and `{image_part}` in the base prompt and preserves those placeholders
+literally in the appended text.
+
 Text, resource links, embedded UTF-8 resources and supported images are accepted. Resource links are passed to the
 model as references; the adapter does not fetch arbitrary URLs. Binary resources other than supported images and
 audio are not supported. Image handling reuses Freehand's existing PNG/JPEG/GIF/WebP support, with up to eight images
@@ -125,9 +131,10 @@ URLs are allowed, so a host can expose local tools without publishing a server o
   Removed, missing and disconnected bindings fail closed rather than falling back to a same-named global server.
   `freehand mcp add/remove` still explicitly edits global configuration.
 
-Limits: 16 MiB per incoming ACP frame, 64 open sessions per process, 64 client MCP servers per session, and a maximum
-120-second wait per session MCP call. Output buffering is bounded; a client that stops reading is disconnected
-rather than allowed to hold the agent indefinitely. Command output uses the existing controller's display limit.
+Limits: 16 MiB per incoming ACP frame, 32 KiB per `_meta.freehand.systemPrompt.append`, 64 open sessions per process,
+64 client MCP servers per session, and a maximum 120-second wait per session MCP call. Output buffering is bounded; a
+client that stops reading is disconnected rather than allowed to hold the agent indefinitely. Command output uses the
+existing controller's display limit.
 
 ## Trust and permissions
 
