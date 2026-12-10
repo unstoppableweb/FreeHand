@@ -162,6 +162,10 @@ class Conversation:
     def prompt(self, rid: Any, blocks: Any, finish: Callable[[Any, dict], None], *, steer: bool = False) -> None:
         text, images = content(blocks, text_only=steer)
         if steer:
+            try:
+                text.encode("utf-8")
+            except UnicodeEncodeError:
+                raise RpcError(-32602, "Steering text must be valid UTF-8.") from None
             with self.lock:
                 if not self.active or self.cancelled or self.ctl.closed:
                     raise RpcError(-32000, "No active prompt can accept steering in this session.")

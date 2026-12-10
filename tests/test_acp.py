@@ -598,8 +598,8 @@ def test_prompt_rejects_late_steer_without_starting_turn(tmp_path):
         ask(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
         sid = ask(2, "session/new", {"cwd": str(tmp_path), "mcpServers": []})["result"]["sessionId"]
         ctl = server.sessions[sid].ctl
-        orig = ctl.report_changes
-        ctl.report_changes = lambda *a: (closing.set(), release.wait(5), orig(*a))[2]
+        orig = ctl.agent.run_turn
+        ctl.agent.run_turn = lambda *a, **kw: (orig(*a, **kw), closing.set(), release.wait(5))[0]
         ask(3, "session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "go"}]}, False)
         assert closing.wait(3)
         steer = {"sessionId": sid, "prompt": [{"type": "text", "text": "late"}], "_meta": STEER_META}
@@ -623,7 +623,7 @@ def test_prompt_rejects_steer_image(peers, tmp_path):
         peer = peers()
         peer.initialize()
         sid = peer.new(tmp_path)
-        for blocks in (img, [{"type": "text", "text": "   "}],
+        for blocks in (img, [{"type": "text", "text": "   "}], [{"type": "text", "text": "\ud800"}],
                        [{"type": "resource_link", "uri": "file:///a.py", "name": "a"}]):
             rid = peer.send("session/prompt", {"sessionId": sid, "prompt": blocks, "_meta": STEER_META})
             assert peer.response(rid)["error"]["code"] == -32602

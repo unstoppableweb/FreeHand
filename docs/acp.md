@@ -100,9 +100,10 @@ unless the request sets the steering flag. One ACP process owns each session's c
 the connection cancels active turns and releases its MCP resources; saved history remains on disk.
 
 An ACP steer adds input to a running turn. To steer, send `session/prompt` with `_meta.freehand.steer: true` and
-nonblank text-only content. FreeHand queues up to two steers in arrival order for the next model call. A malformed
-flag, blank prompt, or non-text block returns `-32602`. A marked request returns `-32000` if the turn cannot accept
-steering or the queue is full.
+nonblank text-only content. FreeHand queues up to two steers in arrival order for the next model call. FreeHand
+returns `-32602` if the steering flag is malformed, the prompt is blank, a block contains non-text content, or the
+text cannot be encoded as UTF-8. A marked request returns `-32000` if the turn cannot accept steering or the queue
+is full.
 
 FreeHand acknowledges a queued steer with `{"stopReason": "end_turn", "_meta": {"freehand": {"steerAccepted": true}}}`.
 The receipt confirms that the input entered the running turn's queue. Model processing is a separate event. If the turn
