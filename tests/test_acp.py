@@ -610,6 +610,7 @@ def test_session_list_capability_filters_and_paging(peers, tmp_path):
 
 
 def test_session_list_stability_vanishing_and_no_secret_reads(tmp_path, monkeypatch):
+    import io
     from freehand import acp
     monkeypatch.setattr(acp, "LIST_PAGE_SIZE", 2)
     work = tmp_path / "work"
@@ -631,7 +632,7 @@ def test_session_list_stability_vanishing_and_no_secret_reads(tmp_path, monkeypa
     (s4_dir / "config.json").write_text(json.dumps({"workdir": str(work.resolve()), "note": "SECRET_CONFIG"}))
     (session.sessions_dir().parent / "auth.json").write_text(json.dumps({"token": "SECRET_AUTH"}))
 
-    real_open = open
+    real_open, real_io_open = open, io.open
     forbidden = {"transcript.json", "messages.json", "config.json", "auth.json"}
     guard = [False]
 
@@ -639,6 +640,11 @@ def test_session_list_stability_vanishing_and_no_secret_reads(tmp_path, monkeypa
         if guard[0] and os.path.basename(os.fspath(file)) in forbidden:
             raise AssertionError(f"session/list must not read {file}")
         return real_open(file, *args, **kwargs)
+
+    def guarded_io_open(file, *args, **kwargs):
+        if guard[0] and os.path.basename(os.fspath(file)) in forbidden:
+            raise AssertionError(f"session/list must not read {file}")
+        return real_io_open(file, *args, **kwargs)
 
     out = []
     server = acp.Server(out.append)
@@ -653,13 +659,20 @@ def test_session_list_stability_vanishing_and_no_secret_reads(tmp_path, monkeypa
     try:
         ask(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
         monkeypatch.setattr("builtins.open", guarded_open)
+        monkeypatch.setattr(io, "open", guarded_io_open)
         monkeypatch.setattr(session, "first_user_text", fail_transcript)
         guard[0] = True
+        with pytest.raises(AssertionError):
+            (s4_dir / "config.json").read_text(encoding="utf-8")
 
+        # Entry vanishing after scan read is skipped during page assembly and replaced from remaining rows.
+        real_live = acp._live_session
+        monkeypatch.setattr(acp, "_live_session", lambda d: d.name != "s3" and real_live(d))
         p1 = ask(2, "session/list", {"cwd": str(work)})["result"]
-        assert [e["sessionId"] for e in p1["sessions"]] == ["s4", "s3"]
+        assert [e["sessionId"] for e in p1["sessions"]] == ["s4", "s2"]
         c1 = p1["nextCursor"]
         assert isinstance(c1, str) and c1
+        monkeypatch.setattr(acp, "_live_session", real_live)
 
         # Cursor bound to another cwd or malformed cursors must fail with -32602.
         assert ask(3, "session/list", {"cwd": str(other), "cursor": c1})["error"]["code"] == -32602
@@ -672,7 +685,7 @@ def test_session_list_stability_vanishing_and_no_secret_reads(tmp_path, monkeypa
         guard[0] = True
 
         real_lstat = os.lstat
-        vanished = str(session.sessions_dir() / "s2" / "session.json")
+        vanished = str(session.sessions_dir() / "s0b" / "session.json")
 
         def vanish_once(path, *args, **kwargs):
             if os.fspath(path) == vanished:
@@ -681,20 +694,28 @@ def test_session_list_stability_vanishing_and_no_secret_reads(tmp_path, monkeypa
 
         monkeypatch.setattr(os, "lstat", vanish_once)
         p2 = ask(5, "session/list", {"cwd": str(work), "cursor": c1})["result"]
-        assert [e["sessionId"] for e in p2["sessions"]] == ["s1", "s0b"]
-        c2 = p2["nextCursor"]
-
-        p3 = ask(6, "session/list", {"cwd": str(work), "cursor": c2})["result"]
-        assert [e["sessionId"] for e in p3["sessions"]] == ["s0a"]
-        assert "nextCursor" not in p3
+        assert [e["sessionId"] for e in p2["sessions"]] == ["s1", "s0a"]
+        assert "nextCursor" not in p2
 
         # Exact multiple of page size omits nextCursor on the last page.
         guard[0] = False
         _write_raw_session("other-2", other.resolve(), mtime=base_ts + 90)
         guard[0] = True
-        exact = ask(7, "session/list", {"cwd": str(other)})["result"]
+        exact = ask(6, "session/list", {"cwd": str(other)})["result"]
         assert [e["sessionId"] for e in exact["sessions"]] == ["other-1", "other-2"]
         assert "nextCursor" not in exact
+
+        # Long Unicode cwd keeps cursor compact via hashed cwd binding.
+        guard[0] = False
+        long_dir = tmp_path / ("ü" * 40) / ("ü" * 40) / ("ü" * 40)
+        long_dir.mkdir(parents=True)
+        for idx in range(3):
+            _write_raw_session(f"u-{idx}", long_dir.resolve(), mtime=base_ts + idx)
+        guard[0] = True
+        lp1 = ask(7, "session/list", {"cwd": str(long_dir)})["result"]
+        assert len(lp1["nextCursor"]) < 256
+        lp2 = ask(8, "session/list", {"cwd": str(long_dir), "cursor": lp1["nextCursor"]})["result"]
+        assert [e["sessionId"] for e in lp1["sessions"] + lp2["sessions"]] == ["u-2", "u-1", "u-0"]
 
         raw_out = json.dumps(out)
         for secret in ("SECRET_TRANSCRIPT", "SECRET_MESSAGE", "SECRET_CONFIG", "SECRET_AUTH"):

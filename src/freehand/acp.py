@@ -4,6 +4,8 @@ from __future__ import annotations
 import base64
 import binascii
 import contextlib
+import hashlib
+import itertools
 import json
 import os
 import queue
@@ -67,6 +69,13 @@ def _decode_cursor(token: Any, cwd: str | None) -> tuple[int, str]:
     return data["t"], data["s"]
 
 
+def _live_session(d: Path) -> bool:
+    try:
+        return stat.S_ISREG(os.lstat(d / "session.json").st_mode) and stat.S_ISREG(os.lstat(d / "config.json").st_mode)
+    except OSError:
+        return False
+
+
 def list_sessions(params: dict[str, Any]) -> dict[str, Any]:
     """List saved sessions from metadata files only; never read transcripts or config contents."""
     raw_cwd = params.get("cwd")
@@ -78,8 +87,9 @@ def list_sessions(params: dict[str, Any]) -> dict[str, Any]:
             filter_cwd = str(Path(raw_cwd).resolve())
         except (OSError, RuntimeError):
             raise RpcError(-32602, "cwd must be an absolute path.") from None
+    cwd_key = hashlib.sha256(filter_cwd.encode("utf-8")).hexdigest() if filter_cwd is not None else None
     raw_cursor = params.get("cursor")
-    after = _decode_cursor(raw_cursor, filter_cwd) if raw_cursor is not None else None
+    after = _decode_cursor(raw_cursor, cwd_key) if raw_cursor is not None else None
     root = session.sessions_dir()
     rows: list[tuple[int, str, str, str | None]] = []
     try:
@@ -128,15 +138,16 @@ def list_sessions(params: dict[str, Any]) -> dict[str, Any]:
     except OSError:
         return {"sessions": []}
     rows.sort(key=lambda r: (r[0], r[1]), reverse=True)
-    page = rows[:LIST_PAGE_SIZE]
+    live = list(itertools.islice((r for r in rows if _live_session(root / r[1])), LIST_PAGE_SIZE + 1))
+    page = live[:LIST_PAGE_SIZE]
     result: dict[str, Any] = {
         "sessions": [
             {"sessionId": sid, "cwd": cwd, "title": title, "updatedAt": _iso_utc(updated_ns)}
             for updated_ns, sid, cwd, title in page
         ]
     }
-    if len(rows) > LIST_PAGE_SIZE:
-        result["nextCursor"] = _encode_cursor(page[-1][0], page[-1][1], filter_cwd)
+    if len(live) > LIST_PAGE_SIZE:
+        result["nextCursor"] = _encode_cursor(page[-1][0], page[-1][1], cwd_key)
     return result
 
 

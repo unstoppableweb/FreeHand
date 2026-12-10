@@ -91,7 +91,8 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
   MCP servers. The supplied `cwd` must match the saved working directory. History is replayed, not re-executed.
 - `session/list`: lists valid saved sessions, including sessions without a prompt yet. Clients can filter by an
   absolute `cwd` and page through results with an opaque cursor. Each result contains the session ID, working
-  directory, saved title, and update time.
+  directory, saved title, and update time. A session that is renamed or removed during paging can be absent from the
+  results.
 
 Text, resource links, embedded UTF-8 resources and supported images are accepted. Resource links are passed to the
 model as references; the adapter does not fetch arbitrary URLs. Binary resources other than supported images and
