@@ -1,7 +1,7 @@
 {
   "name": "freehand-desktop",
   "productName": "Freehand",
-  "version": "0.1.5+fleet.1",
+  "version": "0.1.5+fleet.2",
   "description": "A local-first AI workbench with a bundled Freehand CLI.",
   "homepage": "https://github.com/microsoft/FreeHand",
   "license": "MIT",
