@@ -4,16 +4,20 @@ from __future__ import annotations
 import base64
 import binascii
 import contextlib
+import hashlib
+import itertools
 import json
 import os
 import queue
 import re
 import select
 import signal
+import stat
 import sys
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -21,6 +25,9 @@ from freehand import __version__, acp_mcp, control, mcp, session
 from freehand.runtime.agent import image_part
 
 MAX_BYTES = 16 * 1024 * 1024
+LIST_PAGE_SIZE = 100
+SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+CURSOR_RE = re.compile(r"[A-Za-z0-9_-]+={0,2}")
 
 
 class RpcError(Exception):
@@ -33,6 +40,115 @@ def string(obj: dict[str, Any], key: str) -> str:
     if not isinstance(value, str) or not value or "\x00" in value:
         raise RpcError(-32602, f"{key} must be a nonempty string.")
     return value
+
+
+def _iso_utc(updated_ns: int) -> str | None:
+    try:
+        return datetime.fromtimestamp(updated_ns // 1_000_000_000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _encode_cursor(updated_ns: int, sid: str, cwd: str | None) -> str:
+    raw = json.dumps({"v": 1, "t": updated_ns, "s": sid, "c": cwd}, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def _decode_cursor(token: Any, cwd: str | None) -> tuple[int, str]:
+    if not isinstance(token, str) or not token or len(token) > 4096 or not CURSOR_RE.fullmatch(token):
+        raise RpcError(-32602, "Invalid cursor.")
+    try:
+        data = json.loads(base64.urlsafe_b64decode(token.encode("ascii")).decode("utf-8"))
+    except (ValueError, binascii.Error, UnicodeDecodeError):
+        raise RpcError(-32602, "Invalid cursor.") from None
+    if (not isinstance(data, dict) or set(data) != {"v", "t", "s", "c"}
+            or type(data["v"]) is not int or data["v"] != 1 or type(data["t"]) is not int
+            or not isinstance(data["s"], str) or not SESSION_ID.fullmatch(data["s"])
+            or data["c"] != cwd):
+        raise RpcError(-32602, "Invalid cursor.")
+    return data["t"], data["s"]
+
+
+def _live_session(d: Path) -> bool:
+    try:
+        return stat.S_ISREG(os.lstat(d / "session.json").st_mode) and stat.S_ISREG(os.lstat(d / "config.json").st_mode)
+    except OSError:
+        return False
+
+
+def list_sessions(params: dict[str, Any]) -> dict[str, Any]:
+    """List saved sessions from metadata files only; never read transcripts or config contents."""
+    raw_cwd = params.get("cwd")
+    filter_cwd: str | None = None
+    if raw_cwd is not None:
+        if not isinstance(raw_cwd, str) or not raw_cwd or "\x00" in raw_cwd or not Path(raw_cwd).is_absolute():
+            raise RpcError(-32602, "cwd must be an absolute path.")
+        try:
+            filter_cwd = str(Path(raw_cwd).resolve())
+        except (OSError, RuntimeError):
+            raise RpcError(-32602, "cwd must be an absolute path.") from None
+    cwd_key = hashlib.sha256(filter_cwd.encode("utf-8")).hexdigest() if filter_cwd is not None else None
+    raw_cursor = params.get("cursor")
+    after = _decode_cursor(raw_cursor, cwd_key) if raw_cursor is not None else None
+    root = session.sessions_dir()
+    rows: list[tuple[int, str, str, str | None]] = []
+    try:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                sid = entry.name
+                if not SESSION_ID.fullmatch(sid):
+                    continue
+                try:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    d = Path(entry.path)
+                    sfile = d / "session.json"
+                    sstat = os.lstat(sfile)
+                    cstat = os.lstat(d / "config.json")
+                    if (not stat.S_ISREG(sstat.st_mode) or not stat.S_ISREG(cstat.st_mode)
+                            or sstat.st_size > 1_048_576):
+                        continue
+                    data = json.loads(sfile.read_text(encoding="utf-8"))
+                except (OSError, ValueError, UnicodeDecodeError):
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                entry_cwd = data.get("cwd")
+                if (not isinstance(entry_cwd, str) or not entry_cwd or "\x00" in entry_cwd
+                        or not Path(entry_cwd).is_absolute()):
+                    continue
+                if filter_cwd is not None:
+                    try:
+                        if str(Path(entry_cwd).resolve()) != filter_cwd:
+                            continue
+                    except (OSError, RuntimeError):
+                        continue
+                updated_ns = sstat.st_mtime_ns
+                try:
+                    mstat = os.lstat(d / ".state" / "meta.json")
+                    if stat.S_ISREG(mstat.st_mode):
+                        updated_ns = max(updated_ns, mstat.st_mtime_ns)
+                except OSError:
+                    pass
+                if after is not None and (updated_ns, sid) >= after:
+                    continue
+                raw_title = data.get("title")
+                title = raw_title if isinstance(raw_title, str) and raw_title else None
+                rows.append((updated_ns, sid, entry_cwd, title))
+    except OSError:
+        return {"sessions": []}
+    rows.sort(key=lambda r: (r[0], r[1]), reverse=True)
+    live = list(itertools.islice((r for r in rows if _live_session(root / r[1])), LIST_PAGE_SIZE + 1))
+    page = live[:LIST_PAGE_SIZE]
+    result: dict[str, Any] = {
+        "sessions": [
+            {"sessionId": sid, "cwd": cwd, "title": title, "updatedAt": _iso_utc(updated_ns)}
+            for updated_ns, sid, cwd, title in page
+        ]
+    }
+    if len(live) > LIST_PAGE_SIZE:
+        result["nextCursor"] = _encode_cursor(page[-1][0], page[-1][1], cwd_key)
+    return result
 
 
 def content(blocks: Any) -> tuple[str, list[tuple[str, bytes]]]:
@@ -294,9 +410,12 @@ class Server:
             return {"protocolVersion": 1, "agentInfo": {"name": "freehand", "version": __version__},
                     "agentCapabilities": {"loadSession": True,
                                           "promptCapabilities": {"image": True, "embeddedContext": True},
-                                          "mcpCapabilities": {"http": True, "sse": False}}, "authMethods": []}
+                                          "mcpCapabilities": {"http": True, "sse": False},
+                                          "sessionCapabilities": {"list": {}}}, "authMethods": []}
         if not self.initialized:
             raise RpcError(-32600, "Initialize the connection first.")
+        if method == "session/list":
+            return list_sessions(params)
         if method in ("session/new", "session/load"):
             return self.open(params, load=method == "session/load")
         if method not in ("session/prompt", "session/cancel"):
@@ -321,7 +440,7 @@ class Server:
         specs = acp_mcp.validate(params.get("mcpServers"), cwd)
         if load:
             sid = string(params, "sessionId")
-            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", sid):
+            if not SESSION_ID.fullmatch(sid):
                 raise RpcError(-32602, "Invalid sessionId.")
             directory = session.sessions_dir() / sid
             if directory.is_symlink() or not (directory / "config.json").is_file():
