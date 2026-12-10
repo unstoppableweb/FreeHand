@@ -599,7 +599,7 @@ def test_prompt_rejects_late_steer_without_starting_turn(tmp_path):
         sid = ask(2, "session/new", {"cwd": str(tmp_path), "mcpServers": []})["result"]["sessionId"]
         ctl = server.sessions[sid].ctl
         orig = ctl.agent.run_turn
-        ctl.agent.run_turn = lambda *a, **kw: (orig(*a, **kw), closing.set(), release.wait(5))[0]
+        ctl.agent.run_turn = lambda *a, **kw: (orig(*a, **kw), closing.set(), release.wait())[0]
         ask(3, "session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "go"}]}, False)
         assert closing.wait(3)
         steer = {"sessionId": sid, "prompt": [{"type": "text", "text": "late"}], "_meta": STEER_META}
