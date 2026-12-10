@@ -41,19 +41,19 @@ def system_prompt_append(meta: Any) -> str | None:
         return None
     if not isinstance(meta, dict):
         raise RpcError(-32602, "_meta must be an object.")
-    freehand = meta.get("freehand")
-    if freehand is None:
+    if "freehand" not in meta:
         return None
+    freehand = meta["freehand"]
     if not isinstance(freehand, dict):
         raise RpcError(-32602, "_meta.freehand must be an object.")
-    prompt = freehand.get("systemPrompt")
-    if prompt is None:
+    if "systemPrompt" not in freehand:
         return None
+    prompt = freehand["systemPrompt"]
     if not isinstance(prompt, dict):
         raise RpcError(-32602, "_meta.freehand.systemPrompt must be an object.")
-    append = prompt.get("append")
-    if append is None:
+    if "append" not in prompt:
         return None
+    append = prompt["append"]
     if not isinstance(append, str) or "\x00" in append:
         raise RpcError(-32602, "_meta.freehand.systemPrompt.append must be a string without NUL bytes.")
     try:

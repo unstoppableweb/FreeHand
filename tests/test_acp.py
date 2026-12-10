@@ -582,11 +582,11 @@ def test_system_prompt_append_once_and_protects_placeholders(peers, tmp_path):
 
         resumed = peers()
         resumed.initialize()
-        resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": [], "_meta": meta})
+        resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
         assert resumed.response(resumed.prompt(sid, "second"))["result"] == {"stopReason": "end_turn"}
         assert srv.requests[1]["instructions"] == first
 
-        resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": [], "_meta": meta})
         assert resumed.response(resumed.prompt(sid, "third"))["result"] == {"stopReason": "end_turn"}
         assert srv.requests[2]["instructions"] == first
 
@@ -601,7 +601,8 @@ def test_system_prompt_append_once_and_protects_placeholders(peers, tmp_path):
 def test_system_prompt_append_on_session_load_applies_once(peers, tmp_path):
     extra = "Loaded rule with {transcript_path} and {image_part}."
     meta = {"freehand": {"systemPrompt": {"append": extra}}}
-    srv = FakeResponses([[say("one")], [say("two")], [say("three")]])
+    other_meta = {"freehand": {"systemPrompt": {"append": "Replacement must be ignored."}}}
+    srv = FakeResponses([[say("one")], [say("two")], [say("three")], [say("four")]])
     configure(srv)
     try:
         peer = peers()
@@ -618,10 +619,18 @@ def test_system_prompt_append_on_session_load_applies_once(peers, tmp_path):
         loaded = srv.requests[1]["instructions"]
         assert loaded.endswith(extra) and loaded.count(extra) == 1
         assert loaded.count("{transcript_path}") == 1 and loaded.count("{image_part}") == 1
+        resumed.close()
 
-        resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": [], "_meta": meta})
-        assert resumed.response(resumed.prompt(sid, "third"))["result"] == {"stopReason": "end_turn"}
+        reloaded = peers()
+        reloaded.initialize()
+        reloaded.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        assert reloaded.response(reloaded.prompt(sid, "third"))["result"] == {"stopReason": "end_turn"}
         assert srv.requests[2]["instructions"] == loaded
+
+        reloaded.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": [],
+                                          "_meta": other_meta})
+        assert reloaded.response(reloaded.prompt(sid, "fourth"))["result"] == {"stopReason": "end_turn"}
+        assert srv.requests[3]["instructions"] == loaded
     finally:
         srv.close()
 
@@ -651,8 +660,11 @@ def test_system_prompt_append_validation_and_size_limit(peers, tmp_path):
         before_dirs = set(session.sessions_dir().iterdir())
         for bad_meta in (
             "not-an-object",
+            {"freehand": None},
             {"freehand": "not-an-object"},
+            {"freehand": {"systemPrompt": None}},
             {"freehand": {"systemPrompt": "not-an-object"}},
+            {"freehand": {"systemPrompt": {"append": None}}},
             {"freehand": {"systemPrompt": {"append": 123}}},
             {"freehand": {"systemPrompt": {"append": "has\x00nul"}}},
             {"freehand": {"systemPrompt": {"append": "a" * (32 * 1024 + 1)}}},
@@ -666,5 +678,26 @@ def test_system_prompt_append_validation_and_size_limit(peers, tmp_path):
         err = peer.response(peer.send("session/load", {"sessionId": sid, "cwd": str(tmp_path),
                                                        "mcpServers": [], "_meta": too_big}))
         assert err["error"]["code"] == -32602 and "32 KiB" in err["error"]["message"]
+    finally:
+        srv.close()
+
+
+def test_system_prompt_append_does_not_leak_into_auto_title(peers, tmp_path):
+    extra = "Reply only in JSON."
+    srv = FakeResponses([[say("ok")], [say("Short title")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.request("session/new", {
+            "cwd": str(tmp_path), "mcpServers": [],
+            "_meta": {"freehand": {"systemPrompt": {"append": extra}}},
+        })["sessionId"]
+        assert peer.response(peer.prompt(sid, "hello"))["result"] == {"stopReason": "end_turn"}
+        assert srv.requests[0]["instructions"].endswith(extra)
+        peer.close()
+
+        assert session.auto_title(session.sessions_dir() / sid) == "Short title"
+        assert srv.requests[1]["instructions"] == session.TITLE_PROMPT
     finally:
         srv.close()
