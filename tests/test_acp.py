@@ -525,3 +525,180 @@ def test_retry_notice_separates_repeated_partial_text_without_echoing_errors(tmp
     text = "".join(m["params"]["update"]["content"]["text"] for m in messages)
     assert "retry" in text.lower() and "private-provider-credential" not in text
     assert text.startswith("partial") and text.endswith("replacement")
+
+
+def _write_raw_session(sid: str, cwd, *, title: str | None = None, mtime: float | None = None,
+                       with_config: bool = True, with_session: bool = True) -> None:
+    d = session.sessions_dir() / sid
+    d.mkdir(parents=True, exist_ok=True)
+    if with_config:
+        (d / "config.json").write_text(json.dumps({"workdir": str(cwd)}) + "\n", encoding="utf-8")
+    if with_session:
+        info = {"id": sid, "cwd": str(cwd), "created": "2026-12-10T00:00:00+0000", "interactive": True}
+        if title is not None:
+            info["title"] = title
+        (d / "session.json").write_text(json.dumps(info) + "\n", encoding="utf-8")
+        if mtime is not None:
+            os.utime(d / "session.json", (mtime, mtime))
+
+
+def test_session_list_capability_filters_and_paging(peers, tmp_path):
+    from datetime import datetime
+    from freehand import acp
+    a, b, link = tmp_path / "alpha", tmp_path / "beta", tmp_path / "alpha-link"
+    a.mkdir()
+    b.mkdir()
+    link.symlink_to(a)
+
+    peer = peers()
+    assert peer.response(peer.send("session/list"))["error"]["code"] == -32600
+    hello = peer.initialize()
+    assert hello["agentCapabilities"].get("sessionCapabilities") == {"list": {}}
+    assert peer.request("session/list") == {"sessions": []}
+
+    # Sessions with no prompt yet must appear; incomplete directories, files, and symlinks must not.
+    sid_a = peer.new(a)
+    sid_b = peer.new(b)
+    session.set_title(session.sessions_dir() / sid_b, "Named session")
+    _write_raw_session("only-session", a, with_config=False)
+    _write_raw_session("only-config", a, with_session=False)
+    (session.sessions_dir() / "stray-file").write_text("x", encoding="utf-8")
+    (session.sessions_dir() / "symlinked-session").symlink_to(session.sessions_dir() / sid_a)
+    bad = session.sessions_dir() / "corrupt-json"
+    bad.mkdir()
+    (bad / "config.json").write_text("{}\n", encoding="utf-8")
+    (bad / "session.json").write_text("{not-json", encoding="utf-8")
+
+    listed = peer.request("session/list")
+    assert "nextCursor" not in listed
+    by_id = {entry["sessionId"]: entry for entry in listed["sessions"]}
+    assert set(by_id) == {sid_a, sid_b}
+    assert by_id[sid_a]["cwd"] == str(a.resolve()) and by_id[sid_a]["title"] is None
+    assert by_id[sid_b]["cwd"] == str(b.resolve()) and by_id[sid_b]["title"] == "Named session"
+    for entry in by_id.values():
+        assert set(entry) == {"sessionId", "cwd", "title", "updatedAt"}
+        assert entry["updatedAt"].endswith("Z")
+        datetime.fromisoformat(entry["updatedAt"].replace("Z", "+00:00"))
+
+    # cwd filter matches resolved paths, accepts null, and rejects relative or non-string paths.
+    assert [e["sessionId"] for e in peer.request("session/list", {"cwd": str(link)})["sessions"]] == [sid_a]
+    assert len(peer.request("session/list", {"cwd": None})["sessions"]) == 2
+    assert peer.request("session/list", {"cwd": str(tmp_path / "missing")}) == {"sessions": []}
+    for bad_cwd in (".", "relative/dir", "", 123):
+        assert peer.response(peer.send("session/list", {"cwd": bad_cwd}))["error"]["code"] == -32602
+
+    # Paging over more than one page (page size is acp.LIST_PAGE_SIZE = 100) returns every session once.
+    assert acp.LIST_PAGE_SIZE == 100
+    extra = acp.LIST_PAGE_SIZE + 5
+    base_ts = 1_700_000_000
+    for idx in range(extra):
+        _write_raw_session(f"page-{idx:03d}", a.resolve(), mtime=base_ts + idx)
+    seen, cursor, pages = [], None, 0
+    while True:
+        params = {"cwd": str(a)}
+        if cursor is not None:
+            params["cursor"] = cursor
+        page = peer.request("session/list", params)
+        pages += 1
+        assert len(page["sessions"]) <= acp.LIST_PAGE_SIZE
+        seen.extend(e["sessionId"] for e in page["sessions"])
+        cursor = page.get("nextCursor")
+        if cursor is None:
+            break
+    assert pages == 2
+    assert len(seen) == extra + 1 and len(set(seen)) == extra + 1
+
+
+def test_session_list_stability_vanishing_and_no_secret_reads(tmp_path, monkeypatch):
+    from freehand import acp
+    monkeypatch.setattr(acp, "LIST_PAGE_SIZE", 2)
+    work = tmp_path / "work"
+    other = tmp_path / "other"
+    work.mkdir()
+    other.mkdir()
+    base_ts = 1_700_000_000
+    for idx, name in enumerate(("s1", "s2", "s3", "s4")):
+        _write_raw_session(name, work.resolve(), mtime=base_ts + idx * 10)
+    # Tie-break test: two sessions with identical mtime stay deterministically ordered.
+    _write_raw_session("s0a", work.resolve(), mtime=base_ts - 10)
+    _write_raw_session("s0b", work.resolve(), mtime=base_ts - 10)
+    _write_raw_session("other-1", other.resolve(), mtime=base_ts + 100)
+
+    # Plant secret sentinels in transcripts, messages, config.json, and auth.json.
+    s4_dir = session.sessions_dir() / "s4"
+    (s4_dir / "transcript.json").write_text(json.dumps({"items": [{"role": "user", "content": "SECRET_TRANSCRIPT"}]}))
+    (s4_dir / "messages.json").write_text(json.dumps([{"text": "SECRET_MESSAGE", "time": base_ts + 40}]))
+    (s4_dir / "config.json").write_text(json.dumps({"workdir": str(work.resolve()), "note": "SECRET_CONFIG"}))
+    (session.sessions_dir().parent / "auth.json").write_text(json.dumps({"token": "SECRET_AUTH"}))
+
+    real_open = open
+    forbidden = {"transcript.json", "messages.json", "config.json", "auth.json"}
+    guard = [False]
+
+    def guarded_open(file, *args, **kwargs):
+        if guard[0] and os.path.basename(os.fspath(file)) in forbidden:
+            raise AssertionError(f"session/list must not read {file}")
+        return real_open(file, *args, **kwargs)
+
+    out = []
+    server = acp.Server(out.append)
+
+    def ask(rid, method, params=None):
+        server.receive(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}}).encode())
+        return out[-1]
+
+    def fail_transcript(_):
+        raise AssertionError("session/list must not read transcript")
+
+    try:
+        ask(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        monkeypatch.setattr("builtins.open", guarded_open)
+        monkeypatch.setattr(session, "first_user_text", fail_transcript)
+        guard[0] = True
+
+        p1 = ask(2, "session/list", {"cwd": str(work)})["result"]
+        assert [e["sessionId"] for e in p1["sessions"]] == ["s4", "s3"]
+        c1 = p1["nextCursor"]
+        assert isinstance(c1, str) and c1
+
+        # Cursor bound to another cwd or malformed cursors must fail with -32602.
+        assert ask(3, "session/list", {"cwd": str(other), "cursor": c1})["error"]["code"] == -32602
+        for bad_cursor in ("", "not-valid-base64!", "e30=", 123):
+            assert ask(4, "session/list", {"cursor": bad_cursor})["error"]["code"] == -32602
+
+        # Mutate between pages: add a newer session and make a mid-list session vanish while listing.
+        guard[0] = False
+        _write_raw_session("s5-new", work.resolve(), mtime=base_ts + 200)
+        guard[0] = True
+
+        real_lstat = os.lstat
+        vanished = str(session.sessions_dir() / "s2" / "session.json")
+
+        def vanish_once(path, *args, **kwargs):
+            if os.fspath(path) == vanished:
+                raise FileNotFoundError(vanished)
+            return real_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "lstat", vanish_once)
+        p2 = ask(5, "session/list", {"cwd": str(work), "cursor": c1})["result"]
+        assert [e["sessionId"] for e in p2["sessions"]] == ["s1", "s0b"]
+        c2 = p2["nextCursor"]
+
+        p3 = ask(6, "session/list", {"cwd": str(work), "cursor": c2})["result"]
+        assert [e["sessionId"] for e in p3["sessions"]] == ["s0a"]
+        assert "nextCursor" not in p3
+
+        # Exact multiple of page size omits nextCursor on the last page.
+        guard[0] = False
+        _write_raw_session("other-2", other.resolve(), mtime=base_ts + 90)
+        guard[0] = True
+        exact = ask(7, "session/list", {"cwd": str(other)})["result"]
+        assert [e["sessionId"] for e in exact["sessions"]] == ["other-1", "other-2"]
+        assert "nextCursor" not in exact
+
+        raw_out = json.dumps(out)
+        for secret in ("SECRET_TRANSCRIPT", "SECRET_MESSAGE", "SECRET_CONFIG", "SECRET_AUTH"):
+            assert secret not in raw_out
+    finally:
+        guard[0] = False
+        server.close()

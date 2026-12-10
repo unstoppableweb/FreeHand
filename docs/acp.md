@@ -89,6 +89,9 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
   prompt resolves as `cancelled` after turn cleanup. A later prompt can continue the session.
 - `session/load`: uses an exact Freehand session ID, replays saved messages and tools, and binds the client's current
   MCP servers. The supplied `cwd` must match the saved working directory. History is replayed, not re-executed.
+- `session/list`: lists valid saved sessions, including sessions without a prompt yet. Clients can filter by an
+  absolute `cwd` and page through results with an opaque cursor. Each result contains the session ID, working
+  directory, saved title, and update time.
 
 Text, resource links, embedded UTF-8 resources and supported images are accepted. Resource links are passed to the
 model as references; the adapter does not fetch arbitrary URLs. Binary resources other than supported images and
@@ -99,9 +102,9 @@ Different sessions can run concurrently in one process. A second prompt in an al
 silently turned into a steering message. One ACP process owns each session's client MCP binding at a time. Closing
 the connection cancels active turns and releases its MCP resources; saved history remains on disk.
 
-There is no session-list/fork API, remote transport, v2 preview, client filesystem/terminal delegation, or ACP
-permission-request mechanism. Commands run locally via Freehand's existing bash tool. A client must retain the
-returned ID to load a session; `freehand sessions --all` also lists the locally saved IDs.
+There is no session-fork API, remote transport, v2 preview, client filesystem/terminal delegation, or ACP
+permission-request mechanism. Commands run locally via Freehand's existing bash tool. A client can discover saved IDs
+with `session/list` or retain the returned ID; `freehand sessions --all` also lists the locally saved IDs.
 
 ## Session MCP
 
