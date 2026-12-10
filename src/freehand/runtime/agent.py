@@ -225,6 +225,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "stream_max_retries": 5,
     "unbounded_connection_retries": True,
     "stream_idle_timeout_ms": 300000,
+    "system_prompt_append": None,
     "_doc": {
         "model": "logical model name sent to the API (the proxy at api_base maps it to deployments)",
         "api_base": "OpenAI-compatible Responses API base URL including the version; POST {api_base}/responses",
@@ -267,6 +268,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "stream_idle_timeout_ms": "milliseconds without response data before reconnecting (default 300000)",
         "accounts": "gateway prefix -> one account behind it, e.g. {\"gw-\": \"team-a\"}: gw-gpt-6-astra is "
                     "requested as gw/gpt-6-astra@team-a (LiteLLM deployment names); null = the gateway picks",
+        "system_prompt_append": "optional text appended once after the rendered system prompt; null = none",
     },
 }
 
@@ -904,6 +906,8 @@ class Agent:
             _compaction.validate(data.get("compaction"))
             if "progress_updates" in data and type(data["progress_updates"]) is not bool:
                 raise ValueError("progress_updates must be true or false")
+            if data.get("system_prompt_append") is not None and not isinstance(data["system_prompt_append"], str):
+                raise ValueError("system_prompt_append must be a string or null")
         except Exception as exc:  # noqa: BLE001
             self.notes.append(f"[harness] config.json is not valid JSON ({exc}); the previous settings stay in effect.")
             return
@@ -924,6 +928,10 @@ class Agent:
                        .replace("{image_part}", self.provider.image_part))
         if self.cfg.get("progress_updates") is True:
             self.prompt += _progress.PROMPT
+        append = self.cfg.get("system_prompt_append")
+        if isinstance(append, str) and append:
+            sep = "" if not self.prompt else ("\n" if self.prompt.endswith("\n") else "\n\n")
+            self.prompt += sep + append
 
     def switch_api(self, model: str, provider: str, **settings: Any) -> None:
         """Interactive, between turns: move the session to another API (a /model pick of a model that another API
