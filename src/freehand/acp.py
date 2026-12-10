@@ -181,7 +181,20 @@ def system_prompt_append(meta: Any) -> str | None:
     return append or None
 
 
-def content(blocks: Any) -> tuple[str, list[tuple[str, bytes]]]:
+def steer_flag(params: dict[str, Any]) -> bool:
+    meta = params.get("_meta", {})
+    if not isinstance(meta, dict):
+        raise RpcError(-32602, "_meta must be an object.")
+    freehand = meta.get("freehand", {})
+    if not isinstance(freehand, dict):
+        raise RpcError(-32602, "_meta.freehand must be an object.")
+    flag = freehand.get("steer", False)
+    if type(flag) is not bool:
+        raise RpcError(-32602, "_meta.freehand.steer must be a boolean.")
+    return flag
+
+
+def content(blocks: Any, *, text_only: bool = False) -> tuple[str, list[tuple[str, bytes]]]:
     if not isinstance(blocks, list) or not blocks:
         raise RpcError(-32602, "prompt must be a nonempty list of content blocks.")
     texts, images = [], []
@@ -194,6 +207,8 @@ def content(blocks: Any) -> tuple[str, list[tuple[str, bytes]]]:
             if not isinstance(text, str):
                 raise RpcError(-32602, "Text content must be a string.")
             texts.append(text)
+        elif text_only:
+            raise RpcError(-32602, "Steering prompts support text content only.")
         elif kind == "resource_link":
             texts.append(f"{string(block, 'name')}: {string(block, 'uri')}")
         elif kind in ("image", "resource"):
@@ -290,8 +305,20 @@ class Conversation:
                 if self.status not in ("replied", "interrupted", "error"):
                     self.text("agent_message_chunk", event.get("summary", ""))
 
-    def prompt(self, rid: Any, blocks: Any, finish: Callable[[Any, dict], None]) -> None:
-        text, images = content(blocks)
+    def prompt(self, rid: Any, blocks: Any, finish: Callable[[Any, dict], None], *, steer: bool = False) -> None:
+        text, images = content(blocks, text_only=steer)
+        if steer:
+            try:
+                text.encode("utf-8")
+            except UnicodeEncodeError:
+                raise RpcError(-32602, "Steering text must be valid UTF-8.") from None
+            with self.lock:
+                if not self.active or self.cancelled or self.ctl.closed:
+                    raise RpcError(-32000, "No active prompt can accept steering in this session.")
+                if not self.ctl.agent.admit_steer(text.strip()):
+                    raise RpcError(-32000, "Steering is unavailable or the steering queue is full.")
+                finish(rid, {"result": {"stopReason": "end_turn", "_meta": {"freehand": {"steerAccepted": True}}}})
+                return
         with self.lock:
             if self.active:
                 raise RpcError(-32000, "A prompt is already running in this session.")
@@ -441,7 +468,8 @@ class Server:
                     "agentCapabilities": {"loadSession": True,
                                           "promptCapabilities": {"image": True, "embeddedContext": True},
                                           "mcpCapabilities": {"http": True, "sse": False},
-                                          "sessionCapabilities": {"list": {}}}, "authMethods": []}
+                                          "sessionCapabilities": {"list": {}}}, "authMethods": [],
+                    "_meta": {"freehand": {"steer": True}}}
         if not self.initialized:
             raise RpcError(-32600, "Initialize the connection first.")
         if method == "session/list":
@@ -457,7 +485,7 @@ class Server:
         if method == "session/cancel":
             conv.cancel()
         else:
-            conv.prompt(rid, params.get("prompt"), self.finish)
+            conv.prompt(rid, params.get("prompt"), self.finish, steer=steer_flag(params))
         return {}
 
     def open(self, params: dict[str, Any], *, load: bool) -> dict[str, Any]:
@@ -504,6 +532,7 @@ class Server:
             known = acp_mcp.servers(session.load_settings(), directory)
             names = [name for name, spec in known.items() if not spec.get("_acp_removed")]
             ctl.mcp_names = names
+            ctl.agent.strict_inbox = True
             if load and not ctl.fresh:
                 ctl.mcp_refresh = ("<context>\nMCP connections have been refreshed for this session. "
                                    "The current server list replaces the earlier list.\n"

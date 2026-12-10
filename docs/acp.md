@@ -80,7 +80,7 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
 
 ## Supported protocol surface
 
-- `initialize`: negotiates protocol version 1 and declares only implemented capabilities.
+- `initialize`: negotiates protocol version 1 and advertises opt-in steering with `_meta.freehand.steer: true`.
 - `session/new`: creates a normal Freehand session in an existing absolute `cwd`.
 - `session/prompt`: streams assistant text, reasoning when provided by the model, tool starts, running command output
   and final tool status. The result reports the turn's stop reason. Invalid or unsupported content is rejected.
@@ -105,9 +105,20 @@ model as references; the adapter does not fetch arbitrary URLs. Binary resources
 audio are not supported. Image handling reuses Freehand's existing PNG/JPEG/GIF/WebP support, with up to eight images
 per prompt; the selected model must also support images.
 
-Different sessions can run concurrently in one process. A second prompt in an already-busy session is rejected, not
-silently turned into a steering message. One ACP process owns each session's client MCP binding at a time. Closing
+Different sessions can run concurrently in one process. A second `session/prompt` for a busy session returns `-32000`
+unless the request sets the steering flag. One ACP process owns each session's client MCP binding at a time. Closing
 the connection cancels active turns and releases its MCP resources; saved history remains on disk.
+
+An ACP steer adds input to a running turn. To steer, send `session/prompt` with `_meta.freehand.steer: true` and
+nonblank text-only content. FreeHand queues up to two steers in arrival order for the next model call. FreeHand
+returns `-32602` if the steering flag is malformed, the prompt is blank, a block contains non-text content, or the
+text cannot be encoded as UTF-8. A marked request returns `-32000` if the turn cannot accept steering or the queue
+is full.
+
+FreeHand acknowledges a queued steer with `{"stopReason": "end_turn", "_meta": {"freehand": {"steerAccepted": true}}}`.
+The receipt confirms that the input entered the running turn's queue. Model processing is a separate event. If the turn
+ends before queued input reaches the model, FreeHand drops that input. The original prompt reports the turn's final
+stop reason or error.
 
 There is no session-fork API, remote transport, v2 preview, client filesystem/terminal delegation, or ACP
 permission-request mechanism. Commands run locally via Freehand's existing bash tool. A client can discover saved IDs
