@@ -1,6 +1,7 @@
 """ACP is tested through its real stdio entry point, with offline providers and MCP servers."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import queue
@@ -69,8 +70,8 @@ class Peer:
     def new(self, cwd, servers=None):
         return self.request("session/new", {"cwd": str(cwd), "mcpServers": servers or []})["sessionId"]
 
-    def prompt(self, sid, text):
-        return self.send("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": text}]})
+    def prompt(self, sid, text, **extra):
+        return self.send("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": text}], **extra})
 
     def close(self):
         if self.proc.poll() is None:
@@ -525,3 +526,123 @@ def test_retry_notice_separates_repeated_partial_text_without_echoing_errors(tmp
     text = "".join(m["params"]["update"]["content"]["text"] for m in messages)
     assert "retry" in text.lower() and "private-provider-credential" not in text
     assert text.startswith("partial") and text.endswith("replacement")
+
+
+STEER_META = {"freehand": {"steer": True}}
+STEER_OK = {"stopReason": "end_turn", "_meta": {"freehand": {"steerAccepted": True}}}
+
+
+@contextlib.contextmanager
+def held_srv(text, *more):
+    entered, release = threading.Event(), threading.Event()
+    srv = FakeResponses([lambda _: (entered.set(), release.wait(5), [say(text)])[2], *more])
+    configure(srv)
+    try:
+        yield srv, entered, release
+    finally:
+        release.set()
+        srv.close()
+
+
+def test_prompt_rejects_overlap_without_steer_meta(peers, tmp_path):
+    with held_srv("first") as (srv, entered, release):
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        rid = peer.prompt(sid, "initial")
+        assert entered.wait(3)
+        assert peer.response(peer.prompt(sid, "plain overlap"))["error"]["code"] == -32000
+        assert peer.response(peer.prompt(sid, "no", _meta={"freehand": {"steer": False}}))["error"]["code"] == -32000
+        for bad in (None, {"freehand": "yes"}, {"freehand": {"steer": "yes"}}):
+            assert peer.response(peer.prompt(sid, "bad flag", _meta=bad))["error"]["code"] == -32602
+        release.set()
+        assert peer.response(rid)["result"] == {"stopReason": "end_turn"} and len(srv.requests) == 1
+
+
+def test_prompt_accepts_two_steers_in_same_turn(peers, tmp_path):
+    with held_srv("first", [say("after steers")]) as (srv, entered, release):
+        peer = peers()
+        assert peer.initialize().get("_meta", {}).get("freehand", {}).get("steer") is True
+        sid = peer.new(tmp_path)
+        rid = peer.prompt(sid, "initial")
+        assert entered.wait(3)
+        s1, s2 = peer.prompt(sid, "steer one", _meta=STEER_META), peer.prompt(sid, "steer two", _meta=STEER_META)
+        assert peer.response(s1)["result"] == STEER_OK and peer.response(s2)["result"] == STEER_OK
+        assert peer.response(peer.prompt(sid, "steer three", _meta=STEER_META))["error"]["code"] == -32000
+        release.set()
+        assert peer.response(rid)["result"] == {"stopReason": "end_turn"} and len(srv.requests) == 2
+        users = [i["content"][0]["text"] for i in srv.requests[1]["input"] if i.get("role") == "user"]
+        assert users[-2:] == ["steer one", "steer two"]
+        assert len(json.loads((session.sessions_dir() / sid / "messages.json").read_text())) == 1
+
+
+def test_prompt_rejects_late_steer_without_starting_turn(tmp_path):
+    from freehand import acp
+    srv = FakeResponses([[say("done")]])
+    configure(srv)
+    inbox, replies, closing, release = queue.Queue(), {}, threading.Event(), threading.Event()
+    server = acp.Server(inbox.put)
+
+    def wait_for(rid):
+        while rid not in replies:
+            msg = inbox.get(timeout=10)
+            if "id" in msg:
+                replies[msg["id"]] = msg
+        return replies.pop(rid)
+
+    def ask(rid, method, params, wait=True):
+        server.receive(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}).encode())
+        return wait_for(rid) if wait else None
+
+    try:
+        ask(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        sid = ask(2, "session/new", {"cwd": str(tmp_path), "mcpServers": []})["result"]["sessionId"]
+        ctl = server.sessions[sid].ctl
+        orig = ctl.report_changes
+        ctl.report_changes = lambda *a: (closing.set(), release.wait(5), orig(*a))[2]
+        ask(3, "session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "go"}]}, False)
+        assert closing.wait(3)
+        steer = {"sessionId": sid, "prompt": [{"type": "text", "text": "late"}], "_meta": STEER_META}
+        assert ask(4, "session/prompt", steer)["error"]["code"] == -32000
+        release.set()
+        assert wait_for(3)["result"] == {"stopReason": "end_turn"}
+        assert ask(5, "session/prompt", steer)["error"]["code"] == -32000
+        assert len(srv.requests) == 1 and len(ctl.messages()) == 1
+    finally:
+        release.set()
+        server.close()
+        srv.close()
+
+
+def test_prompt_rejects_steer_image(peers, tmp_path):
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+    img = [{"type": "image", "mimeType": "image/png", "data": png}]
+    srv = FakeResponses([[say("saw image")]])
+    configure(srv)
+    with contextlib.closing(srv):
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        for blocks in (img, [{"type": "text", "text": "   "}],
+                       [{"type": "resource_link", "uri": "file:///a.py", "name": "a"}]):
+            rid = peer.send("session/prompt", {"sessionId": sid, "prompt": blocks, "_meta": STEER_META})
+            assert peer.response(rid)["error"]["code"] == -32602
+        peer.request("session/prompt", {"sessionId": sid, "prompt": img})
+        parts = srv.requests[0]["input"][0]["content"]
+        assert len(srv.requests) == 1 and any(p["type"] == "input_image" for p in parts)
+
+
+def test_cancel_drops_accepted_steer(peers, tmp_path):
+    with held_srv("late", [say("continued")]) as (srv, entered, release):
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        rid = peer.prompt(sid, "wait for model")
+        assert entered.wait(3)
+        assert peer.response(peer.prompt(sid, "drop me", _meta=STEER_META))["result"] == STEER_OK
+        peer.send("session/cancel", {"sessionId": sid}, notification=True)
+        assert peer.response(rid)["result"] == {"stopReason": "cancelled"}
+        release.set()
+        assert peer.response(peer.prompt(sid, "continue"))["result"] == {"stopReason": "end_turn"}
+        assert "drop me" not in json.dumps(srv.requests[1]["input"])
+        assert "drop me" not in (session.sessions_dir() / sid / "log" / "journal.jsonl").read_text()

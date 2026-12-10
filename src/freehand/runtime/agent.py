@@ -745,6 +745,8 @@ class Agent:
         self._ws_off = False                           # the service refused WebSocket mode: HTTP for the session
         self._inbox: list[tuple[str, list[dict[str, Any]]]] = []  # keep each message paired with its images
         self._inbox_lock = threading.Lock()
+        self.strict_inbox = False          # ACP: admit steers only while submit() is open, never carry across turns
+        self._inbox_open = False
         self.trace = _trace.Trace(_trace.trace_dir(root))   # what each call sent and got back; out of the model's view
         self._req: int | None = None                    # the request being sent in this attempt (trace number)
         self._summary = ""                              # the reasoning summary part being streamed
@@ -837,6 +839,14 @@ class Agent:
             steer = self._steer if not any(parts for _, parts in self._inbox) else None
         if steer is not None:
             steer(text)
+
+    def admit_steer(self, text: str, *, limit: int = 2) -> bool:
+        """Strictly enqueue a text-only steer for the active turn without touching live WebSocket steering."""
+        with self._inbox_lock:
+            if not self._inbox_open or self._cancel.is_set() or len(self._inbox) >= limit:
+                return False
+            self._inbox.append((text, []))
+            return True
 
     def steered(self, texts: list[str]) -> None:
         """Messages the running response took in mid-turn: out of the inbox, into the journal where they went in."""
@@ -1664,7 +1674,16 @@ class Agent:
             self.journal("user", text=text, images=len(images or []))
             self.meta["status"] = "running"
             self.save_transcript()
-            status, summary = self.run_turn(interactive=True)
+            if self.strict_inbox:
+                with self._inbox_lock:
+                    self._inbox_open = not self._cancel.is_set()
+            try:
+                status, summary = self.run_turn(interactive=True)
+            finally:
+                if self.strict_inbox:
+                    with self._inbox_lock:
+                        self._inbox_open = False
+                        self._inbox.clear()
             self.meta["status"] = "idle" if status in ("replied", "done") else status
             self.meta["finish_summary"] = None if status in ("replied", "done") else summary
             if status == "error":
@@ -1857,6 +1876,11 @@ class Agent:
             self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
             # A reply cut off by the output limit is not the model's decision to stop: it gets another call.
             if not calls and resp.get("status") != "incomplete":
+                if self.strict_inbox:
+                    with self._inbox_lock:
+                        if self._inbox:
+                            continue
+                        self._inbox_open = False
                 return ("replied" if interactive else "done"), reply
 
 
